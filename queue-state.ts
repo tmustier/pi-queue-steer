@@ -23,6 +23,7 @@ export function parseQueuedCommand(text: string): QueuedCommand | undefined {
 
 export interface QueuedMessage<TImage = unknown> {
 	id: string;
+	readonly source: "interactive" | "extension";
 	lane: QueueLane;
 	text: string;
 	images: TImage[];
@@ -41,11 +42,15 @@ export class DeliveryQueue<TImage = unknown> {
 	private nextIdNumber = 1;
 	private nextSequence = 1;
 
-	enqueue(lane: QueueLane, text: string, images: readonly TImage[] = []): QueuedMessage<TImage> {
+	enqueue(
+		lane: QueueLane, text: string, images: readonly TImage[] = [],
+		source: QueuedMessage["source"] = "interactive",
+	): QueuedMessage<TImage> {
 		const prefix = lane === "steer" ? "steer" : "follow-up";
 		const item = {
 			id: `${prefix}-${this.nextIdNumber++}`,
 			lane,
+			source,
 			text,
 			images: [...images],
 			sequence: this.nextSequence++,

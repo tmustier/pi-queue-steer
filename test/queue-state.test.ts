@@ -257,7 +257,11 @@ function createHarness(options: {
 		},
 	};
 
+	const deliveries: unknown[] = [];
 	const pi = {
+		events: { emit(name: string, data: unknown) {
+			if (name === "pi-queue-steer:delivery") deliveries.push(data);
+		} },
 		on(name: string, handler: Handler) {
 			const registered = handlers.get(name) ?? [];
 			registered.push(handler);
@@ -284,6 +288,7 @@ function createHarness(options: {
 
 	return {
 		emit,
+		deliveries,
 		sent,
 		submitted,
 		compactCalls,
@@ -581,6 +586,41 @@ test("editing-mode Enter saves in place without changing the delivery lane", asy
 	assert.equal(harness.sent.length, 0);
 	await harness.emit("turn_end", { message: { role: "assistant", stopReason: "toolUse" } });
 	assert.deepEqual(harness.sent[0], { content: "edited", options: { deliverAs: "steer" } });
+});
+
+test("delivery reports the original sender after editing and moving identical rows", async () => {
+	const h = createHarness();
+	await h.emit("session_start");
+	await h.emit("input", { source: "extension", text: "same", streamingBehavior: "followUp" });
+	await enqueue(h, "followUp", "original");
+	h.editor.handleInput("alt-up");
+	h.editor.setText("same");
+	h.editor.handleInput("\x1bt");
+	h.editor.handleInput("enter");
+	await h.emit("turn_end", { message: { role: "assistant", stopReason: "toolUse" } });
+	assert.equal(h.sent[0].content, "same");
+	await h.emit("input", { source: "extension", text: "same", streamingBehavior: "steer" });
+	await h.emit("agent_end");
+	await h.emit("input", { source: "extension", text: "same", streamingBehavior: "followUp" });
+	assert.deepEqual(h.deliveries, [
+		{ id: "follow-up-2", source: "interactive" },
+		{ id: "follow-up-1", source: "extension" },
+	]);
+});
+
+test("deleting a human row leaves no origin for an identical automated message", async () => {
+	const h = createHarness();
+	await h.emit("session_start");
+	await enqueue(h, "followUp", "same");
+	h.editor.handleInput("alt-up");
+	h.editor.handleInput("\x1bx");
+	h.editor.handleInput("enter");
+	await h.emit("input", { source: "extension", text: "same" });
+	assert.deepEqual(h.deliveries, []);
+	await h.emit("input", { source: "extension", text: "same", streamingBehavior: "followUp" });
+	await h.emit("agent_end");
+	await h.emit("input", { source: "extension", text: "same" });
+	assert.deepEqual(h.deliveries, [{ id: "follow-up-2", source: "extension" }]);
 });
 
 test("Escape rolls back an inline edit and releases its pin", async () => {
