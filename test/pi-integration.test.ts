@@ -321,6 +321,37 @@ test("real retry finishes before the extension releases its queued follow-up", a
 	}
 });
 
+test("another extension's follow-up joins the visible queue and is delivered once", async () => {
+	let sender: Parameters<ExtensionFactory>[0] | undefined;
+	const senderExtension: ExtensionFactory = (pi) => {
+		sender = pi;
+	};
+	const harness = await createIntegrationHarness({ extraExtensions: [senderExtension] });
+	try {
+		const active = gatedResponse("active response");
+		harness.faux.setResponses([active.step, fauxAssistantMessage("follow-up response")]);
+		const started = nextAgentStart(harness.session);
+		const prompt = harness.session.prompt("active prompt");
+		await within(started, () => "active run did not start");
+
+		const finished = nextAgentRunForUser(harness.session, "note from another extension");
+		sender!.sendUserMessage("note from another extension", { deliverAs: "followUp" });
+		await new Promise((resolve) => setTimeout(resolve, 5));
+		// Pi's native follow-up list stays empty: the row is in queue-steer's lane.
+		assert.deepEqual(harness.session.getFollowUpMessages(), []);
+		const beforeRelease = userTexts(harness.session);
+
+		active.release();
+		await prompt;
+		await within(finished, () => userTexts(harness.session).join(" | "));
+		assert.deepEqual(userTexts(harness.session), ["active prompt", "note from another extension"]);
+		assert.equal(harness.session.getLastAssistantText(), "follow-up response");
+		assert.deepEqual(beforeRelease, ["active prompt"]);
+	} finally {
+		await harness.cleanup();
+	}
+});
+
 test("Pi 0.87 finishes settled handlers before starting queue-steer's requested run", async () => {
 	const trace: string[] = [];
 	let enterFirstSettled: (() => void) | undefined;
