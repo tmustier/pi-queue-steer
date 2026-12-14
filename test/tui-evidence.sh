@@ -98,7 +98,7 @@ start_pi() {
 	local mode=$2
 	write_settings "$mode"
 	tmux -S "$SOCKET" kill-session -t "$SESSION" >/dev/null 2>&1 || true
-	rm -f "$STATE_DIR"/{events.jsonl,provider-calls.jsonl,runtime-inits.log,gate-*,hold-summary,release-summary,fail-summary}
+	rm -f "$STATE_DIR"/{events.jsonl,provider-calls.jsonl,runtime-inits.log,gate-*,hold-summary,release-summary,fail-summary,overflowed}
 	tmux -S "$SOCKET" -f /dev/null new-session -d -s "$SESSION" -x 120 -y 36 -c "$WORK_DIR"
 	tmux -S "$SOCKET" set-option -g extended-keys on
 	tmux -S "$SOCKET" set-option -g extended-keys-format csi-u
@@ -196,11 +196,7 @@ fi
 # Real public overflow path with a tiny faux context window.
 echo "Running automatic overflow scenario"
 start_pi 1000 one-at-a-time
-printf 'BLOCK:overflow ' > "$STATE_DIR/overflow-input.txt"
-head -c 20000 /dev/zero | tr '\0' x >> "$STATE_DIR/overflow-input.txt"
-tmux -S "$SOCKET" load-buffer "$STATE_DIR/overflow-input.txt"
-tmux -S "$SOCKET" paste-buffer -d -t "$PANE"
-tmux -S "$SOCKET" send-keys -t "$PANE" Enter
+send_text "BLOCK:overflow OVERFLOW"
 wait_file "$STATE_DIR/provider-calls.jsonl" "BLOCK:overflow"
 queue_follow_up "after automatic overflow"
 touch "$STATE_DIR/gate-overflow"

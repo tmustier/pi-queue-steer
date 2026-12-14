@@ -59,6 +59,15 @@ const respond: FauxResponseFactory = async (context, options, state) => {
 			await new Promise((resolve) => setTimeout(resolve, 20));
 		}
 	}
+	// Pi compacts an oversized prompt before sending it, so overflow arrives as
+	// a provider error, once, which Pi compacts and retries.
+	if (lastUser.includes("OVERFLOW") && !existsSync(pathInState("overflowed"))) {
+		appendFileSync(pathInState("overflowed"), "");
+		return fauxAssistantMessage("", {
+			stopReason: "error",
+			errorMessage: "prompt is too long: 1200 tokens > 1000 maximum",
+		});
+	}
 	return fauxAssistantMessage(`FAUX RESPONSE: ${lastUser.slice(0, 160)}`);
 };
 
