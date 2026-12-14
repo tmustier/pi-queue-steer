@@ -512,14 +512,20 @@ test("real public prompt path triggers overflow compaction and preserves a queue
 			}
 			trace.push(event.type);
 		});
-		const active = gatedResponse("partial response");
+		// Pi compacts an oversized prompt before sending it, so the overflow comes
+		// from the provider, as a "prompt is too long" error, which Pi retries.
+		const active = gatedResponse("", {
+			stopReason: "error",
+			errorMessage: "prompt is too long: 1200 tokens > 1000 maximum",
+		});
 		harness.faux.setResponses([
 			active.step,
+			fauxAssistantMessage("retried after compaction"),
 			fauxAssistantMessage("completed queued follow-up"),
 		]);
 		const activeStarted = nextAgentStart(harness.session);
 		const compactionEnded = nextCompactionEnd(harness.session);
-		const prompt = harness.session.prompt("x".repeat(20_000));
+		const prompt = harness.session.prompt("overflowing prompt");
 		await within(activeStarted, () => trace.join(", "));
 		await harness.session.prompt("queued across overflow", { streamingBehavior: "followUp" });
 		const queuedRun = nextAgentRunForUser(harness.session, "queued across overflow");
@@ -529,10 +535,11 @@ test("real public prompt path triggers overflow compaction and preserves a queue
 		const compaction = await within(compactionEnded, () => trace.join(", "));
 		await within(queuedRun, () => trace.join(", "));
 		assert.equal(compaction.reason, "overflow");
-		assert.equal(compaction.willRetry, false);
+		assert.equal(compaction.willRetry, true);
 		assert.equal(compaction.result?.summary, "overflow integration summary");
 		assert.equal(userTexts(harness.session).filter((text) => text === "queued across overflow").length, 1);
-		assert.equal(harness.faux.state.callCount, 2);
+		assert.equal(harness.faux.state.callCount, 3);
+		assert.deepEqual(userTexts(harness.session).slice(-1), ["queued across overflow"]);
 		assert.equal(harness.session.getLastAssistantText(), "completed queued follow-up");
 	} finally {
 		await harness.cleanup();
