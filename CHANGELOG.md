@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.3 - 2026-12-14
+
 ### Fixed
 
 - Capture steering and follow-ups that other extensions send with `pi.sendUserMessage` while the agent works, instead of letting them bypass the visible queue into Pi's native one.
