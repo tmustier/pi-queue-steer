@@ -252,7 +252,7 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 	let nativeCompactionInput: "none" | "pending" | "running" = "none";
 	// Rows this extension hands to Pi. They come back through the input event as
 	// extension input and must pass through rather than be queued again.
-	const outgoing: string[] = [];
+	const outgoing: Pick<QueuedMessage, "id" | "source" | "text">[] = [];
 	const isCompacting = (): boolean => blockingActivity === "compact" || blockingActivity === "auto-compact";
 	const trackNativeCompactionSubmission = (
 		text: string,
@@ -372,7 +372,7 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 		renderQueue(ctx);
 		for (const item of prepared) {
 			// The handoff comes back through the input event as extension input.
-			outgoing.push(item.text);
+			outgoing.push({ id: item.id, source: item.source, text: item.text });
 			pi.sendUserMessage(userContent(item), deliverAs ? { deliverAs } : undefined);
 		}
 	};
@@ -751,9 +751,10 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 	pi.on("input", (event, ctx) => {
 		if (ctx.mode !== "tui") return { action: "continue" };
 		if (event.source === "extension") {
-			const own = outgoing.indexOf(event.text);
+			const own = outgoing.findIndex(row => row.text === event.text);
 			if (own !== -1) {
-				outgoing.splice(own, 1);
+				const [{ id, source }] = outgoing.splice(own, 1);
+				pi.events.emit("pi-queue-steer:delivery", { id, source });
 				return { action: "continue" };
 			}
 			// Another extension's steer or follow-up joins the visible queue. Slash
@@ -764,7 +765,7 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 				|| event.text.trimStart().startsWith("/")
 			) return { action: "continue" };
 			activeContext = ctx;
-			queue.enqueue(event.streamingBehavior, event.text, event.images);
+			queue.enqueue(event.streamingBehavior, event.text, event.images, event.source);
 			renderQueue(ctx);
 			return { action: "handled" };
 		}
