@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+
+- Simplify dispatch around Pi's fire-and-forget message handoff: one preparation and delivery path, without recovery branches for synchronous send failures that Pi's public API cannot produce. Prompt and Skill expansion failures still restore and pause the batch.
+- Remove unused queue methods and unreachable guards, with their mock-only tests.
+
 ## 0.2.3 - 2026-12-14
 
 ### Fixed
