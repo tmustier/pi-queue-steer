@@ -253,15 +253,6 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 	// Rows this extension hands to Pi. They come back through the input event as
 	// extension input and must pass through rather than be queued again.
 	const outgoing: string[] = [];
-	const deliver = (item: QueuedMessage<ImageContent>, deliverAs?: QueueLane): void => {
-		outgoing.push(item.text);
-		try {
-			pi.sendUserMessage(userContent(item), deliverAs ? { deliverAs } : undefined);
-		} catch (error) {
-			outgoing.splice(outgoing.lastIndexOf(item.text), 1);
-			throw error;
-		}
-	};
 	const isCompacting = (): boolean => blockingActivity === "compact" || blockingActivity === "auto-compact";
 	const trackNativeCompactionSubmission = (
 		text: string,
@@ -279,15 +270,6 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 		steer: settingsManager?.getSteeringMode() ?? "one-at-a-time",
 		followUp: settingsManager?.getFollowUpMode() ?? "one-at-a-time",
 	});
-
-	const pauseAfterPreparationFailure = (ctx: ExtensionContext, lane: QueueLane, error: unknown): void => {
-		paused = true;
-		renderQueue(ctx);
-		ctx.ui.notify(
-			`Could not prepare queued ${laneLabel(lane)}; queue paused: ${error instanceof Error ? error.message : String(error)}`,
-			"error",
-		);
-	};
 
 	const laneIsHeld = (lane: QueueLane): boolean => {
 		if (!editSession) return false;
@@ -360,11 +342,46 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 		);
 	};
 
-	const dispatchLaneAtBoundary = (ctx: ExtensionContext, lane: QueueLane): boolean => {
+	/**
+	 * Expand and hand rows to Pi. An expansion failure returns them to the front
+	 * of their lane and pauses the queue. `sendUserMessage` is fire-and-forget:
+	 * Pi reports a later rejection as a runtime error event, never by throwing
+	 * here, and inferring rejection from queue timing could duplicate a delayed
+	 * successful handoff.
+	 */
+	const deliverMessages = (
+		ctx: ExtensionContext,
+		lane: QueueLane,
+		items: readonly QueuedMessage<ImageContent>[],
+		deliverAs?: QueueLane,
+	): void => {
+		let prepared: QueuedMessage<ImageContent>[];
+		try {
+			const commands = pi.getCommands();
+			prepared = items.map((item) => ({ ...item, text: expandQueuedInput(item.text, commands) }));
+		} catch (error) {
+			queue.prependMany(items);
+			paused = true;
+			renderQueue(ctx);
+			ctx.ui.notify(
+				`Could not prepare queued ${laneLabel(lane)}; queue paused: ${error instanceof Error ? error.message : String(error)}`,
+				"error",
+			);
+			return;
+		}
+		renderQueue(ctx);
+		for (const item of prepared) {
+			// The handoff comes back through the input event as extension input.
+			outgoing.push(item.text);
+			pi.sendUserMessage(userContent(item), deliverAs ? { deliverAs } : undefined);
+		}
+	};
+
+	const dispatchLaneAtBoundary = (ctx: ExtensionContext, lane: QueueLane): void => {
 		activeContext = ctx;
 		if (paused || blockingActivity || nativeCompactionInput === "pending" || laneIsHeld(lane)) {
 			renderQueue(ctx);
-			return false;
+			return;
 		}
 		const mode = queueModes()[lane];
 		const headId = queue.peek(lane)?.id;
@@ -373,58 +390,30 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 		));
 		if (items.length === 0) {
 			renderQueue(ctx);
-			return false;
+			return;
 		}
-		let prepared: QueuedMessage<ImageContent>[];
-		try {
-			const commands = pi.getCommands();
-			prepared = items.map((item) => ({ ...item, text: expandQueuedInput(item.text, commands) }));
-		} catch (error) {
-			queue.prependMany(items);
-			pauseAfterPreparationFailure(ctx, lane, error);
-			return false;
-		}
-		renderQueue(ctx);
-		let submitted = 0;
-		try {
-			for (const item of prepared) {
-				deliver(item, lane);
-				submitted += 1;
-			}
-			// The public send API is fire-and-forget. Once invoked, do not infer
-			// rejection from aggregate queue timing: a delayed preflight could
-			// otherwise accept the original after we restored and duplicate it.
-			return true;
-		} catch (error) {
-			queue.prependMany(items.slice(submitted));
-			renderQueue(ctx);
-			ctx.ui.notify(
-				`Could not deliver queued ${laneLabel(lane)}: ${error instanceof Error ? error.message : String(error)}`,
-				"error",
-			);
-			return false;
-		}
+		deliverMessages(ctx, lane, items, lane);
 	};
 
 	// Execute the command row at the lane head. Only called when the agent is idle.
-	const executeCommandRow = (ctx: ExtensionContext, lane: QueueLane): boolean => {
+	const executeCommandRow = (ctx: ExtensionContext, lane: QueueLane): void => {
 		const next = queue.peek(lane);
-		if (!next) return false;
+		if (!next) return;
 		const command = itemCommand(next);
-		if (!command) return false;
+		if (!command) return;
 		const submit = tuiSubmit;
 		if (command.kind === "reload" && !submit) {
 			paused = true;
 			renderQueue(ctx);
 			ctx.ui.notify("Could not run queued /reload; queue paused because no interactive submit handler is available", "error");
-			return false;
+			return;
 		}
 		queue.shift(lane);
 		paused = false;
 		renderQueue(ctx);
 		if (command.kind === "compact") {
 			startCompaction(ctx, command.instructions);
-			return true;
+			return;
 		}
 		blockingActivity = "reload";
 		// Defer so the extension runtime is never torn down from inside this handler.
@@ -432,41 +421,20 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 			reloadSubmitTimer = undefined;
 			submit?.("/reload");
 		}, 0);
-		return true;
 	};
 
-	const sendHeadMessage = (ctx: ExtensionContext, lane: QueueLane, deliverAs?: QueueLane): boolean => {
-		const head = queue.peek(lane);
-		if (!head) return false;
-		let prepared: QueuedMessage<ImageContent>;
-		try {
-			prepared = { ...head, text: expandQueuedInput(head.text, pi.getCommands()) };
-		} catch (error) {
-			pauseAfterPreparationFailure(ctx, lane, error);
-			return false;
-		}
-		queue.shift(lane);
+	const sendHeadMessage = (ctx: ExtensionContext, lane: QueueLane, deliverAs?: QueueLane): void => {
+		const head = queue.shift(lane);
+		if (!head) return;
 		paused = false;
-		renderQueue(ctx);
-		try {
-			deliver(prepared, deliverAs);
-			return true;
-		} catch (error) {
-			queue.prepend(head);
-			renderQueue(ctx);
-			ctx.ui.notify(
-				`Could not send queued ${laneLabel(lane)}: ${error instanceof Error ? error.message : String(error)}`,
-				"error",
-			);
-			return false;
-		}
+		deliverMessages(ctx, lane, [head], deliverAs);
 	};
 
-	const dispatchFromIdle = (ctx: ExtensionContext): boolean => {
+	const dispatchFromIdle = (ctx: ExtensionContext): void => {
 		activeContext = ctx;
 		if (blockingActivity || nativeCompactionInput !== "none") {
 			renderQueue(ctx);
-			return false;
+			return;
 		}
 		const lane: QueueLane | undefined = queue.laneLength("steer") > 0
 			? "steer"
@@ -475,11 +443,10 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 				: undefined;
 		if (!lane || laneIsHeld(lane)) {
 			renderQueue(ctx);
-			return false;
+			return;
 		}
-		const head = queue.peek(lane);
-		if (head && itemCommand(head)) return executeCommandRow(ctx, lane);
-		return sendHeadMessage(ctx, lane);
+		if (itemCommand(queue.peek(lane)!)) executeCommandRow(ctx, lane);
+		else sendHeadMessage(ctx, lane);
 	};
 
 	const finishCompaction = (ctx: ExtensionContext): void => {
@@ -510,18 +477,17 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 		renderQueue(ctx);
 	};
 
-	const sendFollowUpNow = (ctx: ExtensionContext): boolean => {
+	const sendFollowUpNow = (ctx: ExtensionContext): void => {
 		const head = queue.peek("followUp");
-		if (!head) return false;
+		if (!head) return;
 		const headCommand = itemCommand(head);
-		if (headCommand) {
-			if (blockingActivity === "reload" || !ctx.isIdle()) {
-				ctx.ui.notify(`Queued /${headCommand.kind} runs when the agent is idle`, "info");
-				return false;
-			}
-			return executeCommandRow(ctx, "followUp");
+		if (!headCommand) {
+			sendHeadMessage(ctx, "followUp", ctx.isIdle() ? undefined : "steer");
+		} else if (blockingActivity === "reload" || !ctx.isIdle()) {
+			ctx.ui.notify(`Queued /${headCommand.kind} runs when the agent is idle`, "info");
+		} else {
+			executeCommandRow(ctx, "followUp");
 		}
-		return sendHeadMessage(ctx, "followUp", ctx.isIdle() ? undefined : "steer");
 	};
 
 	const finishEditing = (
@@ -848,7 +814,7 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 		if (nativeCompactionInput === "pending") nativeCompactionInput = "running";
 	});
 
-	pi.on("turn_end", async (event, ctx) => {
+	pi.on("turn_end", (event, ctx) => {
 		activeContext = ctx;
 		if (event.message.role === "assistant" && event.message.stopReason === "aborted") {
 			if (queue.length > 0 && blockingActivity !== "compact") paused = true;
@@ -856,13 +822,13 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 			return;
 		}
 		if (paused) return;
-		await dispatchLaneAtBoundary(ctx, "steer");
+		dispatchLaneAtBoundary(ctx, "steer");
 	});
 
 	// Pi checks its native queues again after extension agent_end handlers.
 	// Feeding one item (or an all-mode batch) here preserves native follow-up
 	// continuation semantics without relinquishing later editable rows early.
-	pi.on("agent_end", async (event, ctx) => {
+	pi.on("agent_end", (event, ctx) => {
 		activeContext = ctx;
 		if (paused) return;
 		const lastMessage = event.messages.at(-1);
@@ -879,10 +845,10 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 			return;
 		}
 		if (queue.laneLength("steer") > 0) {
-			await dispatchLaneAtBoundary(ctx, "steer");
+			dispatchLaneAtBoundary(ctx, "steer");
 			return;
 		}
-		await dispatchLaneAtBoundary(ctx, "followUp");
+		dispatchLaneAtBoundary(ctx, "followUp");
 	});
 
 	pi.on("agent_settled", (_event, ctx) => {
