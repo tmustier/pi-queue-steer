@@ -76,6 +76,8 @@ The extension keeps Pi’s 2 delivery classes:
 
 The extension hands messages back to Pi’s native queues only when their delivery boundary arrives. They remain visible and editable before that point. Pi records delivered rows as normal user messages. Queue ownership is TUI-only; RPC, JSON and print-mode input pass through unchanged.
 
+Steering and follow-ups that other extensions send with `pi.sendUserMessage` while the agent works join the same visible lanes, so you can edit, reorder or remove them like your own rows. Extension text starting with `/` stays in Pi's native queue, because the extension cannot tell whether the sender asked Pi to expand it. Custom messages sent with `pi.sendMessage` are not user input and are not captured.
+
 ## Prompt templates and Agent Skills
 
 Queued `/do-less this code`, `/skill:bro` and `/bro` rows stay short and editable, then expand when delivered. `/bro` is shorthand for `/skill:bro` unless a built-in, prompt or extension already uses that name. Template arguments and images are preserved; unknown slash input remains ordinary text.

@@ -250,6 +250,18 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 	let blockingActivity: "compact" | "auto-compact" | "reload" | undefined;
 	let compactionFinishTimer: ReturnType<typeof setTimeout> | undefined;
 	let nativeCompactionInput: "none" | "pending" | "running" = "none";
+	// Rows this extension hands to Pi. They come back through the input event as
+	// extension input and must pass through rather than be queued again.
+	const outgoing: string[] = [];
+	const deliver = (item: QueuedMessage<ImageContent>, deliverAs?: QueueLane): void => {
+		outgoing.push(item.text);
+		try {
+			pi.sendUserMessage(userContent(item), deliverAs ? { deliverAs } : undefined);
+		} catch (error) {
+			outgoing.splice(outgoing.lastIndexOf(item.text), 1);
+			throw error;
+		}
+	};
 	const isCompacting = (): boolean => blockingActivity === "compact" || blockingActivity === "auto-compact";
 	const trackNativeCompactionSubmission = (
 		text: string,
@@ -376,7 +388,7 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 		let submitted = 0;
 		try {
 			for (const item of prepared) {
-				pi.sendUserMessage(userContent(item), { deliverAs: lane });
+				deliver(item, lane);
 				submitted += 1;
 			}
 			// The public send API is fire-and-forget. Once invoked, do not infer
@@ -437,7 +449,7 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 		paused = false;
 		renderQueue(ctx);
 		try {
-			pi.sendUserMessage(userContent(prepared), deliverAs ? { deliverAs } : undefined);
+			deliver(prepared, deliverAs);
 			return true;
 		} catch (error) {
 			queue.prepend(head);
@@ -771,7 +783,26 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("input", (event, ctx) => {
-		if (ctx.mode !== "tui" || event.source !== "interactive") return { action: "continue" };
+		if (ctx.mode !== "tui") return { action: "continue" };
+		if (event.source === "extension") {
+			const own = outgoing.indexOf(event.text);
+			if (own !== -1) {
+				outgoing.splice(own, 1);
+				return { action: "continue" };
+			}
+			// Another extension's steer or follow-up joins the visible queue. Slash
+			// text stays native: the sender chose whether Pi expands it, and the
+			// input event does not say which.
+			if (
+				(event.streamingBehavior !== "steer" && event.streamingBehavior !== "followUp")
+				|| event.text.trimStart().startsWith("/")
+			) return { action: "continue" };
+			activeContext = ctx;
+			queue.enqueue(event.streamingBehavior, event.text, event.images);
+			renderQueue(ctx);
+			return { action: "handled" };
+		}
+		if (event.source !== "interactive") return { action: "continue" };
 		activeContext = ctx;
 
 		// Safety net for editor wrappers installed after ours: an editing submit
@@ -896,6 +927,7 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 		blockingActivity = undefined;
 		nativeCompactionInput = "none";
 		tuiSubmit = undefined;
+		outgoing.length = 0;
 		queue.clear();
 	});
 
