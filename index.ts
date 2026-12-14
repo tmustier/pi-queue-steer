@@ -615,7 +615,7 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 			};
 
 			const embedsWorkingStatus = "embedWorkingStatus" in editor && editor.embedWorkingStatus === true;
-			editor.render = (width: number): string[] => {
+			editor.render = (width: number) => {
 				if (!editSession || renderingInline) return renderEditor(width);
 				return embedsWorkingStatus ? extractEmbeddedStatusBorder(renderEditor(width)) : [];
 			};
