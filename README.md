@@ -30,7 +30,7 @@ pi install git:github.com/tmustier/pi-queue-steer
 Pin the current release:
 
 ```bash
-pi install git:github.com/tmustier/pi-queue-steer@v0.2.3
+pi install git:github.com/tmustier/pi-queue-steer@v0.2.5
 ```
 
 Then start a new Pi session or run `/reload`.
@@ -77,6 +77,19 @@ The extension keeps Pi’s 2 delivery classes:
 The extension hands messages back to Pi’s native queues only when their delivery boundary arrives. They remain visible and editable before that point. Pi records delivered rows as normal user messages. Queue ownership is TUI-only; RPC, JSON and print-mode input pass through unchanged.
 
 Steering and follow-ups that other extensions send with `pi.sendUserMessage` while the agent works join the same visible lanes, so you can edit, reorder or remove them like your own rows. Extension text starting with `/` stays in Pi's native queue, because the extension cannot tell whether the sender asked Pi to expand it. Custom messages sent with `pi.sendMessage` are not user input and are not captured.
+
+## Row events for other extensions
+
+Another extension can follow queued rows and show a note under one, through `pi.events`:
+
+| Event | Data | When |
+|---|---|---|
+| `pi-queue-steer:queued` | `{ id, source, lane, text }` | A row joins the queue |
+| `pi-queue-steer:edited` | `{ id, source, lane, text, removed }` | A saved edit changed the row's text or lane, or removed it |
+| `pi-queue-steer:delivery` | `{ id, source }` | The row is handed to Pi |
+| `pi-queue-steer:note` (you emit it) | `{ id, text }` | Shows `text` under the row, replacing any earlier note |
+
+A note shows in full for 30 seconds, then folds to one line. Selecting the row opens it again. It goes when the row is edited, removed or delivered.
 
 ## Prompt templates and Agent Skills
 

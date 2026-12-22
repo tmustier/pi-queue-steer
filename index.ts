@@ -9,7 +9,7 @@ import {
 	type Theme,
 	type ThemeColor,
 } from "@earendil-works/pi-coding-agent";
-import { matchesKey, truncateToWidth, visibleWidth, type Component, type EditorComponent } from "@earendil-works/pi-tui";
+import { matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type EditorComponent } from "@earendil-works/pi-tui";
 import { extractEmbeddedStatusBorder, extractInlineEditorLines } from "./editor-render.ts";
 import { expandQueuedInput, queuesDuringCompaction } from "./queued-input.ts";
 import {
@@ -37,6 +37,16 @@ declare global {
 }
 const REMOVE_ROW_KEY = "alt+x";
 const TOGGLE_LANE_KEY = "alt+t";
+
+// agent-default (not a user rule): 2026-12-22. Long enough to read a few sentences.
+const NOTE_FOLD_MS = 30_000;
+
+/** Text another extension shows under a queued row. It folds to one line once it has had time to be read. */
+interface RowNote {
+	text: string;
+	folded: boolean;
+	timer: ReturnType<typeof setTimeout>;
+}
 
 type QueueMode = "all" | "one-at-a-time";
 type EditorFactory = NonNullable<ReturnType<ExtensionContext["ui"]["getEditorComponent"]>>;
@@ -82,6 +92,7 @@ interface TimelineItem extends QueuedMessage<ImageContent> {
 	movedLane: boolean;
 	held: boolean;
 	command: QueuedCommand | undefined;
+	note: RowNote | undefined;
 }
 
 class QueueTimelineWidget implements Component {
@@ -198,6 +209,7 @@ class QueueTimelineWidget implements Component {
 			const commandNote = item.command && !item.movedLane ? this.theme.fg("dim", " · runs when idle") : "";
 			const body = this.theme.fg("muted", compactText(item));
 			lines.push(`${border("│")} ${fitCell(`${prefix}${body}${commandNote}${moved}`, cellWidth)} ${border("│")}`);
+			this.renderNote(lines, item, cellWidth, border);
 			return;
 		}
 
@@ -219,6 +231,20 @@ class QueueTimelineWidget implements Component {
 		for (const note of notes) {
 			lines.push(`${border("│")} ${fitCell(this.theme.fg("dim", `${" ".repeat(prefixWidth)}↳ ${note}`), cellWidth)} ${border("│")}`);
 		}
+		this.renderNote(lines, item, cellWidth, border);
+	}
+
+	/** Notes fold to one line after a while; selecting the row opens them again. */
+	private renderNote(lines: string[], item: TimelineItem, cellWidth: number, border: (text: string) => string): void {
+		if (!item.note) return;
+		const textWidth = Math.max(1, cellWidth - 4);
+		const body = item.note.folded && item.id !== this.editingId
+			? [truncateToWidth(item.note.text.replace(/\s+/g, " "), textWidth, "…")]
+			: wrapTextWithAnsi(item.note.text, textWidth);
+		for (const [index, line] of body.entries()) {
+			const prefix = index === 0 ? this.theme.fg("dim", "  ↳ ") : "    ";
+			lines.push(`${border("│")} ${fitCell(`${prefix}${line}`, cellWidth)} ${border("│")}`);
+		}
 	}
 
 	invalidate(): void {}
@@ -237,6 +263,7 @@ function itemCommand(item: Pick<QueuedMessage<ImageContent>, "text" | "images">)
 
 export default function queueSteerExtension(pi: ExtensionAPI) {
 	const queue = new DeliveryQueue<ImageContent>();
+	const notes = new Map<string, RowNote>();
 	let editSession: QueueEditSession<ImageContent> | undefined;
 	let activeContext: ExtensionContext | undefined;
 	let renderInlineEditor: InlineEditorRenderer | undefined;
@@ -310,6 +337,7 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 				movedLane: lane !== item.lane,
 				held: heldLane[item.lane] && (modes[item.lane] === "all" || heads[item.lane] === item.id),
 				command: itemCommand({ text, images }),
+				note: notes.get(item.id),
 			};
 		});
 		return [
@@ -320,9 +348,21 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 		];
 	};
 
+	const dropNote = (id: string): void => {
+		clearTimeout(notes.get(id)?.timer);
+		notes.delete(id);
+	};
+
+	/** Queue a row and tell other extensions its ID, so they can follow it and attach a note. */
+	const enqueueRow = (...row: Parameters<typeof queue.enqueue>): void => {
+		const { id, source, lane, text } = queue.enqueue(...row);
+		pi.events.emit("pi-queue-steer:queued", { id, source, lane, text });
+	};
+
 	const renderQueue = (ctx: ExtensionContext): void => {
 		activeContext = ctx;
 		if (queue.length === 0) paused = false;
+		for (const id of [...notes.keys()]) if (!queue.get(id)) dropNote(id);
 		if (ctx.mode !== "tui" || queue.length === 0) {
 			ctx.ui.setWidget(WIDGET_ID, undefined);
 			return;
@@ -472,7 +512,7 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 	};
 
 	const deferCommand = (ctx: ExtensionContext, text: string): void => {
-		queue.enqueue("followUp", text);
+		enqueueRow("followUp", text);
 		paused = false;
 		renderQueue(ctx);
 	};
@@ -498,6 +538,7 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 	): void => {
 		const session = editSession;
 		if (!session) return;
+		const before = queue.snapshot();
 		const result = save ? session.commit(queue, text, images) : undefined;
 
 		editSession = undefined;
@@ -507,6 +548,15 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 		}
 		if (result?.moved) {
 			ctx.ui.notify(`Moved ${result.moved} queued message${result.moved === 1 ? "" : "s"} to the other lane`, "info");
+		}
+		for (const { id, source, lane, text: oldText } of before) {
+			const row = queue.get(id);
+			if (row?.text === oldText && row.lane === lane) continue;
+			// A note answers the row as it was, so it goes when the row changes.
+			dropNote(id);
+			pi.events.emit("pi-queue-steer:edited", {
+				id, source, lane: row?.lane ?? lane, text: row?.text ?? oldText, removed: !row,
+			});
 		}
 		renderQueue(ctx);
 
@@ -703,7 +753,7 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 				return;
 			}
 			if (command?.kind === "reload" && !editSession && (blockingActivity === "reload" || !ctx.isIdle())) {
-				queue.enqueue("followUp", text, []);
+				enqueueRow("followUp", text, []);
 				paused = false;
 				renderQueue(ctx);
 				return;
@@ -729,6 +779,22 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 			installEditor(ctx);
 		}, 0);
 	};
+
+	pi.events.on("pi-queue-steer:note", (data) => {
+		const { id, text } = data as { id: string; text: string };
+		if (!activeContext || !queue.get(id)) return;
+		dropNote(id);
+		const note: RowNote = {
+			text: text.trim(),
+			folded: false,
+			timer: setTimeout(() => {
+				note.folded = true;
+				if (activeContext) renderQueue(activeContext);
+			}, NOTE_FOLD_MS),
+		};
+		notes.set(id, note);
+		renderQueue(activeContext);
+	});
 
 	pi.on("session_start", (event, ctx) => {
 		activeContext = ctx;
@@ -765,7 +831,7 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 				|| event.text.trimStart().startsWith("/")
 			) return { action: "continue" };
 			activeContext = ctx;
-			queue.enqueue(event.streamingBehavior, event.text, event.images, event.source);
+			enqueueRow(event.streamingBehavior, event.text, event.images, event.source);
 			renderQueue(ctx);
 			return { action: "handled" };
 		}
@@ -781,7 +847,7 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 
 		const command = parseQueuedCommand(event.text);
 		if (event.streamingBehavior === "steer" || event.streamingBehavior === "followUp") {
-			queue.enqueue(event.streamingBehavior, event.text, event.images);
+			enqueueRow(event.streamingBehavior, event.text, event.images);
 			paused = false;
 			renderQueue(ctx);
 			return { action: "handled" };
@@ -789,7 +855,7 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 
 		// Alt+Enter can bypass Pi's built-in command dispatch while idle.
 		if (event.streamingBehavior === undefined && command && (event.images?.length ?? 0) === 0 && ctx.isIdle()) {
-			queue.enqueue("followUp", event.text, event.images ?? []);
+			enqueueRow("followUp", event.text, event.images ?? []);
 			paused = false;
 			renderQueue(ctx);
 			dispatchFromIdle(ctx);
@@ -895,6 +961,7 @@ export default function queueSteerExtension(pi: ExtensionAPI) {
 		nativeCompactionInput = "none";
 		tuiSubmit = undefined;
 		outgoing.length = 0;
+		for (const id of [...notes.keys()]) dropNote(id);
 		queue.clear();
 	});
 
