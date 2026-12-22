@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.5 - 2026-12-22
+
+### Added
+
+- Report queued and edited rows on `pi.events`, and let another extension show a note under a row. The note folds to one line after 30 seconds and opens again while the row is selected.
+
 ## 0.2.4 - 2026-12-21
 
 Includes 0.2.3, which was tagged but never published to npm.

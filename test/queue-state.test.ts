@@ -258,10 +258,16 @@ function createHarness(options: {
 	};
 
 	const deliveries: unknown[] = [];
+	const rowEvents: Array<[string, any]> = [];
+	const busHandlers = new Map<string, (data: unknown) => void>();
 	const pi = {
-		events: { emit(name: string, data: unknown) {
-			if (name === "pi-queue-steer:delivery") deliveries.push(data);
-		} },
+		events: {
+			emit(name: string, data: unknown) {
+				if (name === "pi-queue-steer:delivery") deliveries.push(data);
+				else rowEvents.push([name.replace("pi-queue-steer:", ""), data]);
+			},
+			on(name: string, handler: (data: unknown) => void) { busHandlers.set(name, handler); },
+		},
 		on(name: string, handler: Handler) {
 			const registered = handlers.get(name) ?? [];
 			registered.push(handler);
@@ -289,6 +295,8 @@ function createHarness(options: {
 	return {
 		emit,
 		deliveries,
+		rowEvents,
+		note: (id: string, text: string) => busHandlers.get("pi-queue-steer:note")?.({ id, text }),
 		sent,
 		submitted,
 		compactCalls,
@@ -606,6 +614,79 @@ test("delivery reports the original sender after editing and moving identical ro
 		{ id: "follow-up-2", source: "interactive" },
 		{ id: "follow-up-1", source: "extension" },
 	]);
+});
+
+test("reports queued, edited, moved and removed rows, and nothing for a cancelled or unchanged edit", async () => {
+	const h = createHarness();
+	await h.emit("session_start");
+	await enqueue(h, "followUp", "first");
+	const row = { id: "follow-up-1", source: "interactive" };
+	assert.deepEqual(h.rowEvents.splice(0), [["queued", { ...row, lane: "followUp", text: "first" }]]);
+
+	h.editor.handleInput("alt-up");
+	h.editor.setText("dropped");
+	h.editor.handleInput("escape");
+	h.editor.handleInput("alt-up");
+	h.editor.handleInput("enter");
+	assert.deepEqual(h.rowEvents, []);
+
+	h.editor.handleInput("alt-up");
+	h.editor.setText("second");
+	h.editor.handleInput("\x1bt");
+	h.editor.handleInput("enter");
+	assert.deepEqual(h.rowEvents.splice(0), [["edited", { ...row, lane: "steer", text: "second", removed: false }]]);
+
+	h.editor.handleInput("alt-up");
+	h.editor.handleInput("\x1bx");
+	h.editor.handleInput("enter");
+	assert.deepEqual(h.rowEvents, [["edited", { ...row, lane: "steer", text: "second", removed: true }]]);
+});
+
+test("a note sits under its row, folds after a while and opens while the row is selected", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const h = createHarness();
+	await h.emit("session_start");
+	await enqueue(h, "steer", "steer row");
+	await enqueue(h, "followUp", "follow-up row");
+	const note = "A reply that is long enough to need more than one line inside the box, ending here.";
+	h.note("follow-up-2", note);
+
+	const open = renderWidget(h).split("\n");
+	const row = open.findIndex((line) => line.includes("follow-up row"));
+	assert.match(open[row + 1], /↳ A reply/);
+	assert.match(open[row + 2], /ending here\./);
+	assert.ok(open.every((line) => visibleWidth(line) === 76));
+
+	t.mock.timers.tick(30_000);
+	const folded = renderWidget(h);
+	assert.equal(folded.split("\n").length, open.length - 1);
+	assert.match(folded, /↳ A reply.*…/);
+	assert.doesNotMatch(folded, /ending here/);
+
+	h.editor.handleInput("alt-up");
+	assert.match(renderWidget(h), /ending here/);
+	h.editor.handleInput("escape");
+	assert.doesNotMatch(renderWidget(h), /ending here/);
+});
+
+test("a note goes when its row is edited or delivered", async () => {
+	const h = createHarness();
+	await h.emit("session_start");
+	await enqueue(h, "followUp", "original");
+	h.note("follow-up-1", "old reply");
+	h.editor.handleInput("alt-up");
+	h.editor.setText("changed");
+	h.editor.handleInput("enter");
+	assert.doesNotMatch(renderWidget(h), /old reply/);
+
+	h.note("follow-up-1", "new reply");
+	assert.match(renderWidget(h), /new reply/);
+	await enqueue(h, "followUp", "later");
+	await h.emit("agent_end");
+	assert.doesNotMatch(renderWidget(h), /new reply/);
+	h.note("follow-up-1", "too late");
+	assert.doesNotMatch(renderWidget(h), /too late/);
+	await h.emit("session_shutdown", { reason: "quit" });
 });
 
 test("deleting a human row leaves no origin for an identical automated message", async () => {
